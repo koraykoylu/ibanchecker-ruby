@@ -21,8 +21,9 @@ module IbanChecker
   # "PLAN_REQUIRED", raised as APIError; its #response carries required_plan
   # and upgrade_url.
   #
-  # country_format works without a key, limited to 100 requests an hour per
-  # IP. That hourly limit applies to country_format only.
+  # country_format works without a key. It is limited to 100 requests an hour
+  # per IP, with or without one; that hourly limit applies to country_format
+  # only. The monthly quota is shared by all keys of the same email address.
   #
   #   client = IbanChecker::Client.new(ENV["IBANCHECKER_API_KEY"])   # or .new("iban_your_key")
   #   result = client.validate("DE89 3704 0044 0532 0130 00")
@@ -87,8 +88,8 @@ module IbanChecker
     # Named country_format rather than format because Kernel#format is
     # sprintf, and shadowing it inside this class would be a trap.
     #
-    # The only call that works without a key, limited to 100 requests an hour
-    # per IP.
+    # The only call that works without a key. Limited to 100 requests an hour
+    # per IP, with or without one.
     def country_format(country)
       FormatSpec.from_api(request("GET", "/formats/#{escape(country.to_s.downcase)}"))
     end

@@ -4,8 +4,10 @@ module IbanChecker
   # Base class for every error this client raises.
   #
   # A malformed IBAN is not an error: Client#validate returns a
-  # ValidationResult with +valid?+ false. These are raised for transport,
-  # authentication, quota and server-side problems only.
+  # ValidationResult with +valid?+ false. These are raised for bad requests
+  # (HTTP 400, an empty IBAN included), unknown country codes and BICs (404),
+  # and authentication, plan, quota, rate-limit, server-side and transport
+  # problems.
   class Error < StandardError
     # HTTP status that produced this error, when there was one.
     attr_reader :status
@@ -37,11 +39,11 @@ module IbanChecker
   # The requested country code or BIC was not found (HTTP 404).
   class NotFoundError < Error; end
 
-  # The key's monthly quota was exceeded, or the call costs more than the
-  # requests left this month ("QUOTA_EXCEEDED"), or Client#country_format
-  # without a key went over 100 requests an hour ("RATE_LIMIT_EXCEEDED")
-  # (HTTP 429). Bulk validation counts one request per IBAN and extraction one
-  # per IBAN found.
+  # The monthly quota, shared by all keys of the same email address, was
+  # exceeded, or the call costs more than the requests left this month
+  # ("QUOTA_EXCEEDED"), or Client#country_format, with or without a key, went
+  # over 100 requests an hour per IP ("RATE_LIMIT_EXCEEDED") (HTTP 429). Bulk
+  # validation counts one request per IBAN and extraction one per IBAN found.
   class RateLimitError < Error; end
 
   # Any error status without a class of its own, or a body that could not be
