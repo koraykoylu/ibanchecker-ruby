@@ -2,7 +2,7 @@
 
 Official Ruby client for the [ibanchecker.cash](https://ibanchecker.cash) IBAN validation API.
 
-Validate IBANs across 92 countries, validate up to 100 IBANs per request, extract IBANs from free text, look up country format specifications, and resolve SWIFT/BIC codes. No IBAN data is stored or logged; all validation runs in memory at the edge.
+Validate IBANs across 92 countries, one at a time or up to 10,000 in one request, see what to read before you pay an account, extract IBANs from free text, look up country format specifications, resolve SWIFT/BIC codes, and draw payment QR codes. No IBAN data is stored or logged; all validation runs in memory at the edge.
 
 ## Install
 
@@ -41,7 +41,7 @@ end
 
 ## Authentication
 
-`validate`, `validate_bulk`, `extract` and `lookup_bic` need an API key. Without one the API answers HTTP 401 and the client raises `IbanChecker::AuthenticationError`. `lookup_bic` used to work without a key; it no longer does. The free key from [ibanchecker.cash/api-docs](https://ibanchecker.cash/api-docs) covers `validate` only, 100 requests a month; paid plans are at [ibanchecker.cash/pricing](https://ibanchecker.cash/pricing).
+`validate`, `validate_bulk`, `extract`, `lookup_bic` and `payment_qr` need an API key. Without one the API answers HTTP 401 and the client raises `IbanChecker::AuthenticationError`. `lookup_bic` used to work without a key; it no longer does. The free key from [ibanchecker.cash/api-docs](https://ibanchecker.cash/api-docs) covers `validate` only, 100 requests a month; paid plans are at [ibanchecker.cash/pricing](https://ibanchecker.cash/pricing).
 
 `country_format` is the only call that works without a key. It is limited to 100 requests an hour per IP, with or without one. Beyond that the API answers HTTP 429 with `error_code` `"RATE_LIMIT_EXCEEDED"`. This hourly limit applies to `country_format` only.
 
@@ -57,28 +57,32 @@ formats = IbanChecker::Client.new   # country_format only
 | Method | Plan | Largest call |
 | --- | --- | --- |
 | `validate` | any key, including the free key | one IBAN |
-| `validate_bulk` | Basic or above (Basic, Starter, Growth, Enterprise) | 100 IBANs |
+| `validate_bulk` | Basic or above (Basic, Starter, Growth, Enterprise) | 500 IBANs on Basic, 2,500 on Starter, 10,000 on Growth and Enterprise |
 | `lookup_bic` | Basic or above (Basic, Starter, Growth, Enterprise) | one BIC |
+| `payment_qr` | Basic or above (Basic, Starter, Growth, Enterprise) | one code |
 | `extract` | Growth or above (Growth, Enterprise) | 50,000 characters |
 | `country_format` | no key needed | one country |
 
-A key whose email address has a verified account at [ibanchecker.cash/dashboard](https://ibanchecker.cash/dashboard) can try the calls its plan lacks: `validate_bulk` with up to 10 IBANs per call, `lookup_bic`, and `extract` with up to 5,000 characters per call. This applies to any plan that lacks the call, so a Basic key with a verified account can try `extract` as well. A trial call over that size gets HTTP 400 with `error_code` `"TOO_MANY_IBANS"` (bulk) or `"TEXT_TOO_LONG"` (extraction), which the client raises as `IbanChecker::BadRequestError`.
+`payment_check` on a result is filled from the Basic plan, `schemes` from the Starter plan.
+
+A key whose email address has a verified account at [ibanchecker.cash/dashboard](https://ibanchecker.cash/dashboard) can try the calls its plan lacks: `validate_bulk` with up to 10 IBANs per call, `lookup_bic`, `payment_qr`, and `extract` with up to 5,000 characters per call. This applies to any plan that lacks the call, so a Basic key with a verified account can try `extract` as well. A call over the size the plan or the trial takes gets HTTP 400 with `error_code` `"TOO_MANY_IBANS"` (bulk) or `"TEXT_TOO_LONG"` (extraction), which the client raises as `IbanChecker::BadRequestError`.
 
 A call outside the key's plan gets HTTP 403 with `error_code` `"PLAN_REQUIRED"`. The client has no class of its own for 403, so it raises `IbanChecker::APIError`; the decoded body on `#response` also carries `required_plan` (`"basic"` or `"growth"`) and `upgrade_url`. See [Error handling](#error-handling).
 
 ### How requests are counted
 
-`validate` and `lookup_bic` count one request each. `validate_bulk` counts one request per IBAN in the call, and `extract` counts one per IBAN found, with at least one per call. A call that costs more than the requests left this month gets HTTP 429 with `error_code` `"QUOTA_EXCEEDED"`, raised as `IbanChecker::RateLimitError`. The monthly quota is shared by all keys of the same email address.
+`validate`, `lookup_bic` and `payment_qr` count one request each. `validate_bulk` counts one request per IBAN in the call, and `extract` counts one per IBAN found, with at least one per call. A call that costs more than the requests left this month gets HTTP 429 with `error_code` `"QUOTA_EXCEEDED"`, raised as `IbanChecker::RateLimitError`. The monthly quota is shared by all keys of the same email address.
 
 ## Methods
 
 | Method | API key | Description |
 | --- | --- | --- |
 | `validate(iban)` | required, any plan | Validate a single IBAN. Returns a `ValidationResult`. |
-| `validate_bulk(ibans)` | required, Basic or above | Validate up to 100 IBANs (10 on a trial). Returns a `BatchResult`. |
+| `validate_bulk(ibans, idempotency_key: nil)` | required, Basic or above | Validate a list, up to the size the plan takes (10 on a trial). Returns a `BatchResult`. |
 | `extract(text)` | required, Growth or above | Find and validate IBANs in free text (up to 50,000 chars, 5,000 on a trial). Returns a `BatchResult`. |
 | `country_format(country)` | optional | IBAN format spec for an ISO country code. Returns a `FormatSpec`. |
 | `lookup_bic(bic)` | required, Basic or above | Resolve an 8 or 11 character BIC. Returns a `BankRecord`. |
+| `payment_qr(iban, name, ...)` | required, Basic or above | Draw the EPC payment QR code for a SEPA account. Returns the image as a binary string. |
 
 `country_format` is the one name that differs from the other ibanchecker clients, where it is `getFormat`. `format` is `Kernel#format`, Ruby's `sprintf`, so a method by that name on this class would shadow it for every line inside the class.
 
@@ -103,6 +107,59 @@ end
 ```
 
 `BatchResult` is `Enumerable`, so `map`, `select` and `find` work on it directly. `count` is the API's own count rather than `Enumerable#count`, so reach for `batch.results.count { |r| ... }` when you want the block form.
+
+A call that timed out may still have been charged. Send an idempotency key with it, and the same key with the same list is answered again within 24 hours without using more requests. The key is 16 to 128 visible ASCII characters, a UUID for example. The default timeout is 10 seconds; give the client a longer one for a list of thousands.
+
+```ruby
+require "securerandom"
+
+client = IbanChecker::Client.new(ENV["IBANCHECKER_API_KEY"], timeout: 60.0)
+key = SecureRandom.uuid   # keep it with the list until you have the answer
+batch = client.validate_bulk(ibans, idempotency_key: key)
+```
+
+### Payment check
+
+`result.payment_check` holds what to read before you pay a valid IBAN: `bank_status` (`"active"`, `"merged"`, `"closed"`, or `nil` when no bank is held for the code), `bank_code_withdrawn`, and `warnings`. A warning has a `code` (`BANK_MERGED`, `BANK_CLOSED`, `BANK_CODE_WITHDRAWN`, `BANK_NOTICE`, `SORT_CODE_MISMATCH`, `NATIONAL_CHECK_FAILED`), a `message`, and, where one is held, the bank's `successor` and the `source` of the notice.
+
+None of it changes `valid?`, and it does not say whether the account exists or whose it is. It comes with the Basic plan and above; below it, on trial calls and on an invalid IBAN it is `nil`.
+
+```ruby
+result = client.validate("ES0200750418150200051332")
+
+result.payment_check&.warnings&.each do |warning|
+  puts "#{warning.code} #{warning.message}"      # BANK_MERGED Banco Popular was absorbed by ...
+  puts "#{warning.successor} #{warning.source}"  # Banco Santander https://www.santander.com/...
+end
+```
+
+### Payment schemes
+
+`result.schemes` tells whether the bank takes part in SEPA Credit Transfer (`sct`), SEPA Instant (`sct_inst`), the two direct debit schemes (`sdd_core`, `sdd_b2b`) and Verification of Payee (`vop`), as the EPC registers stand on the day of the call. Each is `true`, `false` or `nil` when it is not known; all five are `nil` for a bank that has closed or merged.
+
+It comes with the Starter plan and above; below it, on trial calls and when the bank is not in the directory it is `nil`. `lookup_bic` returns the same `schemes` from the Basic plan.
+
+```ruby
+puts "The bank takes instant payments" if result.schemes&.sct_inst
+```
+
+### Payment QR code
+
+`payment_qr` draws the EPC payment QR code, also called GiroCode, that banking apps read to fill in a SEPA transfer. It returns the image itself, an SVG or a PNG.
+
+```ruby
+png = client.payment_qr(
+  "DE89370400440532013000",
+  "Example GmbH",                  # the beneficiary
+  amount: "49.90",                 # euros
+  reference: "Invoice 2026-118",
+  format: "png",                   # "svg" by default
+  size: 512                        # pixels, 128 to 2048
+)
+File.binwrite("invoice.png", png)
+```
+
+A code carries `reference` (free text) or `structured_reference` (ISO 11649, `RF...`), not both. `bic`, `purpose` and `info` are optional. A field that cannot go into the code raises `BadRequestError` with `error_code` `"INVALID_QR_FIELD"` and its name in `e.response["field"]`, and uses no request. Nothing is stored.
 
 ### Extract from text
 
@@ -179,7 +236,7 @@ end
 
 | Class | Raised when |
 | --- | --- |
-| `IbanChecker::BadRequestError` | HTTP 400, the request was malformed, or a trial call was over the trial size (`error_code` `"TOO_MANY_IBANS"` or `"TEXT_TOO_LONG"`) |
+| `IbanChecker::BadRequestError` | HTTP 400, the request was malformed (`error_code` `"INVALID_QR_FIELD"` or `"INVALID_IDEMPOTENCY_KEY"` among others), or over the size the plan or the trial takes (`"TOO_MANY_IBANS"` or `"TEXT_TOO_LONG"`) |
 | `IbanChecker::AuthenticationError` | HTTP 401, the API key is missing, invalid or inactive; every call except `country_format` gets this without a key |
 | `IbanChecker::NotFoundError` | HTTP 404, no such country code or BIC |
 | `IbanChecker::RateLimitError` | HTTP 429, the monthly quota, shared by all keys of the same email address, was exceeded or the call costs more than the requests left (`error_code` `"QUOTA_EXCEEDED"`), or `country_format`, with or without a key, went over 100 requests an hour per IP (`"RATE_LIMIT_EXCEEDED"`) |

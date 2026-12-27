@@ -9,9 +9,9 @@ Gem::Specification.new do |spec|
   spec.email = ["api@ibanchecker.cash"]
 
   spec.summary = "Official Ruby client for the ibanchecker.cash IBAN validation API"
-  spec.description = "Validate IBANs across 92 countries, validate up to 100 IBANs per request, " \
-                     "extract IBANs from free text, look up country format specifications and " \
-                     "resolve SWIFT/BIC codes. No runtime dependencies."
+  spec.description = "Validate IBANs across 92 countries, one at a time or in bulk, extract IBANs " \
+                     "from free text, look up country format specifications, resolve SWIFT/BIC " \
+                     "codes and draw payment QR codes. No runtime dependencies."
   spec.homepage = "https://ibanchecker.cash"
   spec.license = "MIT"
   spec.required_ruby_version = ">= 2.7.0"

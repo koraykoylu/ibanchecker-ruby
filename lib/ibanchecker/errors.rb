@@ -26,8 +26,11 @@ module IbanChecker
     end
   end
 
-  # The request was malformed, or a trial call was over the trial size
-  # ("TOO_MANY_IBANS" for bulk, "TEXT_TOO_LONG" for extraction) (HTTP 400).
+  # The request was malformed (HTTP 400). error_code is "TOO_MANY_IBANS" for a
+  # bulk call over the size the plan or the trial takes, "TEXT_TOO_LONG" for an
+  # extraction that is too long, "INVALID_IDEMPOTENCY_KEY" for a key of the wrong
+  # shape, and "INVALID_QR_FIELD" for a payment QR code that cannot be drawn
+  # (#response["field"] names the field).
   class BadRequestError < Error; end
 
   # The API key is missing, invalid or inactive (HTTP 401).

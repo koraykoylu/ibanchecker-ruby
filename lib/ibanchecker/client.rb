@@ -5,16 +5,16 @@ require "json"
 module IbanChecker
   # Client for the ibanchecker.cash IBAN validation API.
   #
-  # Validate IBANs across 92 countries, validate up to 100 IBANs per request,
-  # extract IBANs from free text, look up country format specifications and
-  # resolve SWIFT/BIC codes.
+  # Validate IBANs across 92 countries, one at a time or up to 10,000 in one
+  # request, extract IBANs from free text, look up country format
+  # specifications, resolve SWIFT/BIC codes and draw payment QR codes.
   #
   # Every call except country_format needs an API key; without one the API
   # answers 401 and AuthenticationError is raised. That includes lookup_bic,
   # which used to work without a key. The free key from
   # https://ibanchecker.cash/api-docs covers validate only, 100 requests a
-  # month. validate_bulk and lookup_bic need the Basic plan or above, and
-  # extract the Growth plan or above. A key whose email address has a verified
+  # month. validate_bulk, lookup_bic and payment_qr need the Basic plan or above,
+  # and extract the Growth plan or above. A key whose email address has a verified
   # account at https://ibanchecker.cash/dashboard can try the calls its plan
   # lacks (validate_bulk up to 10 IBANs, extract up to 5,000 characters per
   # call). A call outside the key's plan gets a 403 with error_code
@@ -61,15 +61,51 @@ module IbanChecker
       ValidationResult.from_api(request("POST", "/validate", "iban" => iban.to_s))
     end
 
-    # Validate up to 100 IBANs in one request. Results come back in the same
+    # Validate a list of IBANs in one request. Results come back in the same
     # order as the input.
     #
-    # Needs an API key on the Basic plan or above, or a trial of up to 10 IBANs
-    # per call for a key with a verified account. Counts one request per IBAN.
-    def validate_bulk(ibans)
+    # One call takes 500 IBANs on the Basic plan, 2,500 on Starter and 10,000 on
+    # Growth and Enterprise, or 10 on the trial of a key with a verified
+    # account. Counts one request per IBAN.
+    #
+    # An idempotency key makes a retry safe: the same key with the same list is
+    # answered again within 24 hours without using more requests. It is 16 to
+    # 128 visible ASCII characters, such as SecureRandom.uuid.
+    def validate_bulk(ibans, idempotency_key: nil)
+      headers = idempotency_key ? { "Idempotency-Key" => idempotency_key.to_s } : {}
       BatchResult.from_api(
-        request("POST", "/validate/bulk", "ibans" => Array(ibans).map(&:to_s))
+        request("POST", "/validate/bulk", { "ibans" => Array(ibans).map(&:to_s) }, headers)
       )
+    end
+
+    # Draw the EPC payment QR code (GiroCode) for a SEPA account and return the
+    # image as a binary string: an SVG, or a PNG with format: "png".
+    #
+    # +name+ is the beneficiary. +amount+ is in euros, as a number or a string.
+    # +reference+ is free text and +structured_reference+ an ISO 11649 reference
+    # (RF...); a code carries one of the two. +bic+ is needed for an account
+    # outside the EEA whose bank the API does not hold. +purpose+ is a purpose
+    # code of up to four characters, +info+ a note to the payer, and +size+ the
+    # width in pixels, 128 to 2048.
+    #
+    # Needs an API key on the Basic plan or above, or a trial for a key with a
+    # verified account. Counts one request; a refused field raises
+    # BadRequestError and counts none. Nothing is stored.
+    def payment_qr(iban, name, amount: nil, reference: nil, structured_reference: nil,
+                   bic: nil, purpose: nil, info: nil, format: "svg", size: 512)
+      payload = {
+        "iban" => iban.to_s,
+        "name" => name.to_s,
+        "amount" => amount_for(amount),
+        "reference" => reference,
+        "structured_reference" => structured_reference,
+        "bic" => bic,
+        "purpose" => purpose,
+        "info" => info,
+        "format" => format.to_s,
+        "size" => size
+      }.compact
+      send_request("POST", "/qr", payload, "Accept" => "image/svg+xml, image/png, application/json").body.to_s.b
     end
 
     # Scan free text (emails, invoices) for IBAN-shaped strings and validate
@@ -106,11 +142,29 @@ module IbanChecker
 
     private
 
-    def request(method, path, payload = nil)
+    # JSON.generate writes a BigDecimal as "0.499e2", which is not an amount.
+    def amount_for(amount)
+      defined?(BigDecimal) && amount.is_a?(BigDecimal) ? amount.to_s("F") : amount
+    end
+
+    def request(method, path, payload = nil, extra_headers = {})
+      response = send_request(method, path, payload, extra_headers)
+      raw = response.body.to_s
+      data = parse(raw)
+      return data if data
+
+      raise APIError.new(
+        raw.strip.empty? ? "The API returned an empty body" : "The API returned a body that is not a JSON object",
+        status: response.status.to_i
+      )
+    end
+
+    # Returns the transport's response, or raises when its status is an error.
+    def send_request(method, path, payload, extra_headers)
       headers = {
         "Accept" => "application/json",
         "User-Agent" => "ibanchecker-ruby/#{VERSION}"
-      }
+      }.merge(extra_headers)
       headers["Authorization"] = "Bearer #{@api_key}" if @api_key
 
       body = nil
@@ -121,16 +175,9 @@ module IbanChecker
 
       response = @transport.call(method, @base_url + path, headers, body)
       status = response.status.to_i
-      raw = response.body.to_s
-      data = parse(raw)
+      raise error_for(status, parse(response.body.to_s)) if status >= 400
 
-      raise error_for(status, data) if status >= 400
-      return data if data
-
-      raise APIError.new(
-        raw.strip.empty? ? "The API returned an empty body" : "The API returned a body that is not a JSON object",
-        status: status
-      )
+      response
     end
 
     # Returns the decoded object, or nil when the body was empty, unparseable

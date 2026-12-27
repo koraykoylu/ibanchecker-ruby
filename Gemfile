@@ -8,3 +8,5 @@ gemspec
 # these are here rather than in the gemspec.
 gem "minitest", "~> 5.0"
 gem "rake", "~> 13.0"
+# An amount may be a BigDecimal, which left the default gems in Ruby 3.4.
+gem "bigdecimal"

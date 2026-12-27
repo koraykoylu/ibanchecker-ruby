@@ -291,6 +291,129 @@ class TestClient < Minitest::Test
   end
 end
 
+class TestPaymentFields < Minitest::Test
+  MERGED = {
+    "valid" => true,
+    "iban" => "ES0200750418150200051332",
+    "payment_check" => {
+      "bank_status" => "merged",
+      "bank_code_withdrawn" => false,
+      "warnings" => [{
+        "code" => "BANK_MERGED",
+        "message" => "Banco Popular was absorbed by Banco Santander.",
+        "successor" => "Banco Santander",
+        "source" => "https://www.santander.com/"
+      }]
+    },
+    "schemes" => { "sct" => nil, "sct_inst" => nil, "sdd_core" => nil, "sdd_b2b" => nil, "vop" => nil }
+  }.freeze
+
+  PNG = "\x89PNG\r\n\x1A\n\x00\xFF".b.freeze
+
+  def client(transport)
+    IbanChecker::Client.new(nil, transport: transport)
+  end
+
+  def test_payment_check_and_schemes_are_mapped
+    result = client(FakeTransport.new(200, MERGED)).validate("ES02")
+
+    assert_equal "merged", result.payment_check.bank_status
+    assert_equal false, result.payment_check.bank_code_withdrawn
+    assert_equal 1, result.payment_check.warnings.size
+    warning = result.payment_check.warnings.first
+    assert_equal "BANK_MERGED", warning.code
+    assert_equal "Banco Santander", warning.successor
+    assert_equal "https://www.santander.com/", warning.source
+    refute_nil result.schemes
+    assert_nil result.schemes.sct
+
+    body = { "valid" => true, "iban" => "X", "schemes" => { "sct" => true, "sct_inst" => false } }
+    schemes = client(FakeTransport.new(200, body)).validate("X").schemes
+    assert_equal [true, false, nil], [schemes.sct, schemes.sct_inst, schemes.vop]
+  end
+
+  def test_payment_fields_are_nil_below_their_plan
+    [{}, { "payment_check" => nil, "schemes" => nil }].each do |extra|
+      result = client(FakeTransport.new(200, { "valid" => true, "iban" => "X" }.merge(extra))).validate("X")
+      assert_nil result.payment_check
+      assert_nil result.schemes
+    end
+  end
+
+  def test_bulk_sends_an_idempotency_key_only_when_given
+    transport = FakeTransport.new(200, { "count" => 1, "valid_count" => 1, "invalid_count" => 0, "results" => [MERGED] })
+    batch = client(transport).validate_bulk(["ES02"], idempotency_key: "0f8fad5b-d9cb-469f-a165-70867728950e")
+
+    assert_equal "0f8fad5b-d9cb-469f-a165-70867728950e", transport.last[:headers]["Idempotency-Key"]
+    assert_equal({ "ibans" => ["ES02"] }, JSON.parse(transport.last[:body]))
+    assert_equal "BANK_MERGED", batch.results.first.payment_check.warnings.first.code
+
+    client(transport).validate_bulk(["ES02"])
+    refute transport.last[:headers].key?("Idempotency-Key")
+  end
+
+  def test_payment_qr_returns_the_image_untouched
+    transport = FakeTransport.new(200, PNG)
+    image = client(transport).payment_qr(
+      "DE89370400440532013000", "Example GmbH",
+      amount: "49.90", structured_reference: "RF18539007547034", format: "png"
+    )
+
+    assert_equal PNG, image
+    assert_equal Encoding::BINARY, image.encoding
+    assert_equal "POST", transport.last[:method]
+    assert_equal "#{IbanChecker::Client::DEFAULT_BASE_URL}/qr", transport.last[:url]
+    assert_equal(
+      { "iban" => "DE89370400440532013000", "name" => "Example GmbH", "amount" => "49.90",
+        "structured_reference" => "RF18539007547034", "format" => "png", "size" => 512 },
+      JSON.parse(transport.last[:body])
+    )
+  end
+
+  def test_a_big_decimal_amount_is_written_as_a_plain_number
+    require "bigdecimal"
+    transport = FakeTransport.new(200, "<svg/>")
+    client(transport).payment_qr("DE89370400440532013000", "Example GmbH", amount: BigDecimal("49.9"))
+    assert_equal "49.9", JSON.parse(transport.last[:body])["amount"]
+  rescue LoadError
+    skip "bigdecimal is not installed"
+  end
+
+  def test_a_refused_qr_field_is_named
+    transport = FakeTransport.new(400, { "error" => "Too large.", "error_code" => "INVALID_QR_FIELD", "field" => "amount" })
+    error = assert_raises(IbanChecker::BadRequestError) do
+      client(transport).payment_qr("DE89370400440532013000", "Example GmbH", amount: 10**12)
+    end
+    assert_equal "INVALID_QR_FIELD", error.error_code
+    assert_equal "amount", error.response["field"]
+  end
+
+  def test_lookup_bic_maps_the_register_fields
+    bank = client(FakeTransport.new(200, {
+                                      "bic" => "HYVEDEMM",
+                                      "address" => "Arabellastraße 12",
+                                      "postal_code" => "81925",
+                                      "schemes" => { "sct" => true, "vop" => true },
+                                      "lei" => "2ZCNRR8UK83OBTEK2170",
+                                      "lei_lapsed_since" => nil,
+                                      "registered_office" => {
+                                        "address" => "Arabellastr. 12, 81925 München", "postal_code" => "81925",
+                                        "city" => "München", "country_code" => "DE", "source" => "gleif"
+                                      },
+                                      "parent_company" => {
+                                        "name" => "UniCredit S.p.A.", "legal_name" => nil, "country_code" => "IT",
+                                        "country_name" => "Italy", "lei" => "549300TRUWO2CD2G5692"
+                                      }
+                                    })).lookup_bic("HYVEDEMM")
+
+    assert_equal true, bank.schemes.vop
+    assert_equal "81925", bank.postal_code
+    assert_equal "München", bank.registered_office.city
+    assert_equal "UniCredit S.p.A.", bank.parent_company.name
+    assert_nil bank.lei_lapsed_since
+  end
+end
+
 class TestNetHttpTransport < Minitest::Test
   def test_it_rejects_methods_the_api_does_not_use
     assert_raises(ArgumentError) do

@@ -62,6 +62,102 @@ module IbanChecker
     end
   end
 
+  # One thing to read before paying the account.
+  #
+  # +code+ is "BANK_MERGED", "BANK_CLOSED", "BANK_CODE_WITHDRAWN",
+  # "BANK_NOTICE", "SORT_CODE_MISMATCH" or "NATIONAL_CHECK_FAILED".
+  # +successor+ is the bank that took over and +source+ the address the notice
+  # comes from; each is nil when none is held.
+  class PaymentWarning
+    attr_reader :code, :message, :successor, :source
+
+    # The untouched warning object from the API response.
+    attr_reader :raw
+
+    def initialize(code: nil, message: nil, successor: nil, source: nil, raw: {})
+      @code = code
+      @message = message
+      @successor = successor
+      @source = source
+      @raw = raw
+    end
+
+    def self.from_api(data)
+      new(
+        code: data["code"],
+        message: data["message"],
+        successor: data["successor"],
+        source: data["source"],
+        raw: data
+      )
+    end
+  end
+
+  # The bank's standing and the warnings a payer should read. None of it changes
+  # +valid?+, and it does not say whether the account exists or whose it is.
+  #
+  # +bank_status+ is "active", "merged" or "closed", and nil when no bank is held
+  # for the code. +bank_code_withdrawn+ is true when the national register has
+  # withdrawn the bank code while the institution goes on.
+  class PaymentCheck
+    attr_reader :bank_status, :bank_code_withdrawn, :warnings
+
+    # The untouched object from the API response.
+    attr_reader :raw
+
+    def initialize(bank_status: nil, bank_code_withdrawn: nil, warnings: [], raw: {})
+      @bank_status = bank_status
+      @bank_code_withdrawn = bank_code_withdrawn
+      @warnings = warnings
+      @raw = raw
+    end
+
+    def self.from_api(data)
+      return nil unless data.is_a?(Hash) && !data.empty?
+
+      rows = data["warnings"]
+      new(
+        bank_status: data["bank_status"],
+        bank_code_withdrawn: data["bank_code_withdrawn"],
+        warnings: rows.is_a?(Array) ? rows.select { |row| row.is_a?(Hash) }.map { |row| PaymentWarning.from_api(row) } : [],
+        raw: data
+      )
+    end
+  end
+
+  # The bank's place in the EPC registers on the day of the call: SEPA Credit
+  # Transfer, SEPA Instant, the two direct debit schemes, and readiness to answer
+  # Verification of Payee requests. A flag is nil when it is not known, and all
+  # five are nil for a bank that has closed or merged.
+  class SchemeParticipation
+    attr_reader :sct, :sct_inst, :sdd_core, :sdd_b2b, :vop
+
+    # The untouched object from the API response.
+    attr_reader :raw
+
+    def initialize(sct: nil, sct_inst: nil, sdd_core: nil, sdd_b2b: nil, vop: nil, raw: {})
+      @sct = sct
+      @sct_inst = sct_inst
+      @sdd_core = sdd_core
+      @sdd_b2b = sdd_b2b
+      @vop = vop
+      @raw = raw
+    end
+
+    def self.from_api(data)
+      return nil unless data.is_a?(Hash) && !data.empty?
+
+      new(
+        sct: data["sct"],
+        sct_inst: data["sct_inst"],
+        sdd_core: data["sdd_core"],
+        sdd_b2b: data["sdd_b2b"],
+        vop: data["vop"],
+        raw: data
+      )
+    end
+  end
+
   # The result of validating one IBAN.
   #
   # +valid?+ is the primary flag. When it is false only +iban+, +formatted+,
@@ -70,12 +166,16 @@ module IbanChecker
   # +valid?+ is the only predicate method here because it is the only field
   # that is always a boolean. +sepa+ and +national_check_valid+ can each be
   # nil, so they are plain readers and nil means "not known for this IBAN".
+  #
+  # +payment_check+ comes with the Basic plan and above and +schemes+ with the
+  # Starter plan and above. Both are nil below those plans, on trial calls and on
+  # an invalid IBAN, and +schemes+ also when the bank is not in the directory.
   class ValidationResult
     ATTRIBUTES = %i[
       iban formatted check_digits bban country country_name
       bank_name bank_type bic bank_city bank_logo bank_code branch_code account_number
       national_check_valid currency currency_name transfer_type sepa flag
-      error error_code
+      payment_check schemes error error_code
     ].freeze
 
     attr_reader(*ATTRIBUTES)
@@ -123,6 +223,8 @@ module IbanChecker
         transfer_type: data["transfer_type"],
         sepa: data["sepa"],
         flag: data["flag"],
+        payment_check: PaymentCheck.from_api(data["payment_check"]),
+        schemes: SchemeParticipation.from_api(data["schemes"]),
         error: data["error"],
         error_code: data["error_code"],
         raw: data
@@ -217,11 +319,75 @@ module IbanChecker
     end
   end
 
-  # The institution behind a SWIFT/BIC code.
+  # The registered office as a public register gives it. +address+ is the whole
+  # address on one line, and +source+ is "gleif", or "giava" for Banca d'Italia's
+  # register. For a foreign bank's branch it can be the bank's office abroad.
+  class RegisteredOffice
+    attr_reader :address, :postal_code, :city, :country_code, :source
+
+    # The untouched object from the API response.
+    attr_reader :raw
+
+    def initialize(address: nil, postal_code: nil, city: nil, country_code: nil, source: nil, raw: {})
+      @address = address
+      @postal_code = postal_code
+      @city = city
+      @country_code = country_code
+      @source = source
+      @raw = raw
+    end
+
+    def self.from_api(data)
+      return nil unless data.is_a?(Hash) && !data.empty?
+
+      new(
+        address: data["address"],
+        postal_code: data["postal_code"],
+        city: data["city"],
+        country_code: data["country_code"],
+        source: data["source"],
+        raw: data
+      )
+    end
+  end
+
+  # The group a bank belongs to.
+  class ParentCompany
+    attr_reader :name, :legal_name, :country_code, :country_name, :lei
+
+    # The untouched object from the API response.
+    attr_reader :raw
+
+    def initialize(name: nil, legal_name: nil, country_code: nil, country_name: nil, lei: nil, raw: {})
+      @name = name
+      @legal_name = legal_name
+      @country_code = country_code
+      @country_name = country_name
+      @lei = lei
+      @raw = raw
+    end
+
+    def self.from_api(data)
+      return nil unless data.is_a?(Hash) && !data.empty?
+
+      new(
+        name: data["name"],
+        legal_name: data["legal_name"],
+        country_code: data["country_code"],
+        country_name: data["country_name"],
+        lei: data["lei"],
+        raw: data
+      )
+    end
+  end
+
+  # The institution behind a SWIFT/BIC code. +parent_company+ is nil when no
+  # parent is held, which does not mean the bank is independent.
   class BankRecord
     ATTRIBUTES = %i[
       bic bic8 bank_code country_code location_code branch_code
       bank_name bank_logo city country_name sepa type status
+      address postal_code schemes lei lei_lapsed_since registered_office parent_company
     ].freeze
 
     attr_reader(*ATTRIBUTES)
@@ -249,6 +415,13 @@ module IbanChecker
         sepa: data["sepa"],
         type: data["type"],
         status: data["status"],
+        address: data["address"],
+        postal_code: data["postal_code"],
+        schemes: SchemeParticipation.from_api(data["schemes"]),
+        lei: data["lei"],
+        lei_lapsed_since: data["lei_lapsed_since"],
+        registered_office: RegisteredOffice.from_api(data["registered_office"]),
+        parent_company: ParentCompany.from_api(data["parent_company"]),
         raw: data
       )
     end
